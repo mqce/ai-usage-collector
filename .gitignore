@@ -1,0 +1,16 @@
+*.log
+*.jsonl
+*token*.txt
+cursor-cookie.txt
+typeless-manual.json
+.env
+.env.*
+config.json
+latest.json
+id_*
+*.pem
+*.key
+known_hosts
+authorized_keys
+__pycache__/
+*.pyc
