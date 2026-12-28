@@ -31,6 +31,7 @@ import sys
 import tempfile
 import time
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone, timedelta
@@ -482,14 +483,82 @@ def ensure_typeless_autostart():
         return True
 
 
-def cdp_targets(port=TYPELESS_CDP_PORT):
-    """GET /json/list, or None when nothing listens on the port."""
+def typeless_autostart_enabled():
+    import winreg
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(f"http://127.0.0.1:{port}/json/list", timeout=2) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return None
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            winreg.QueryValueEx(key, TYPELESS_RUN_VALUE)
+    except OSError:
+        return False
+    approved = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, approved) as key:
+            state, _ = winreg.QueryValueEx(key, TYPELESS_RUN_VALUE)
+        return not (state and state[0] & 1)
+    except OSError:
+        return True
+
+
+def cdp_browser_url(port=TYPELESS_CDP_PORT):
+    """Return the browser WebSocket URL, or None when the port is closed.
+    /json/list can hang when Typeless starts silently, so /json/version is used."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/json/version", timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))["webSocketDebuggerUrl"]
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, ConnectionRefusedError):
+            return None
+        raise RuntimeError(f"CDP port {port} did not respond ({e.reason})") from e
+    except (TimeoutError, socket.timeout) as e:
+        raise RuntimeError(f"CDP port {port} timed out") from e
+
+
+def session_age_seconds():
+    """Seconds since the desktop shell of this session started."""
+    import ctypes
+    import ctypes.wintypes as wt
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    user32.GetShellWindow.restype = wt.HWND
+    kernel32.OpenProcess.restype = wt.HANDLE
+    hwnd = user32.GetShellWindow()
+    if not hwnd:
+        return 0.0
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(pid))
+    handle = kernel32.OpenProcess(0x1000, False, pid.value)
+    if not handle:
+        return float("inf")
+    try:
+        times = [ctypes.c_uint64() for _ in range(4)]
+        if not kernel32.GetProcessTimes(wt.HANDLE(handle), *[ctypes.byref(t) for t in times]):
+            return float("inf")
+        created = times[0].value / 1e7 - 11644473600
+        return max(0.0, time.time() - created)
+    finally:
+        kernel32.CloseHandle(wt.HANDLE(handle))
+
+
+def wait_for_typeless_startup(timeout=120, logon_window=600):
+    """The logon task can run before Typeless autostarts."""
+    if session_age_seconds() > logon_window or not typeless_autostart_enabled():
+        return False
+    deadline = time.monotonic() + timeout
+    waited = False
+    while time.monotonic() < deadline:
+        try:
+            url = cdp_browser_url()
+            if url:
+                with CdpSession(url) as cdp:
+                    if typeless_pages(cdp):
+                        break
+        except (OSError, RuntimeError, KeyError, ValueError):
+            break
+        waited = True
+        time.sleep(5)
+    if waited:
+        time.sleep(10)
+    return waited
 
 
 def typeless_running():
@@ -604,46 +673,81 @@ def ws_recv_message(sock, buf):
             return b"".join(fragments).decode("utf-8"), buf
 
 
-def cdp_evaluate(page, expression):
-    sock, buf = ws_connect(page["webSocketDebuggerUrl"])
-    try:
-        ws_send_text(sock, json.dumps({
-            "id": 1, "method": "Runtime.evaluate",
-            "params": {"expression": expression, "awaitPromise": True,
-                       "returnByValue": True, "timeout": 20000}}))
-        sock.settimeout(30)
-        deadline = time.monotonic() + 40
+class CdpSession:
+    def __init__(self, url):
+        self.sock, self.buf = ws_connect(url)
+        self.next_id = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self.sock.settimeout(1)
+            self.sock.sendall(bytes([0x88, 0x80]) + os.urandom(4))
+        except OSError:
+            pass
+        self.sock.close()
+
+    def call(self, method, params=None, session_id=None, timeout=10):
+        self.next_id += 1
+        message = {"id": self.next_id, "method": method, "params": params or {}}
+        if session_id:
+            message["sessionId"] = session_id
+        ws_send_text(self.sock, json.dumps(message))
+        self.sock.settimeout(timeout)
+        deadline = time.monotonic() + timeout
         while True:
             if time.monotonic() > deadline:
-                raise RuntimeError("CDP evaluation timed out")
-            message, buf = ws_recv_message(sock, buf)
-            reply = json.loads(message)
-            if reply.get("id") == 1:
+                raise RuntimeError(f"CDP {method} timed out")
+            text, self.buf = ws_recv_message(self.sock, self.buf)
+            reply = json.loads(text)
+            if reply.get("id") == self.next_id:
                 break
+        if "error" in reply:
+            raise RuntimeError(f"CDP {method} failed: {reply['error'].get('message')}")
+        return reply.get("result", {})
+
+
+def typeless_pages(cdp):
+    def rank(t):
+        url = t.get("url", "")
+        return 0 if "floating-bar" in url else 1 if "hub" in url else 2
+    infos = cdp.call("Target.getTargets").get("targetInfos", [])
+    pages = [t for t in infos
+             if t.get("type") == "page" and "/Typeless/" in t.get("url", "")]
+    return sorted(pages, key=rank)
+
+
+def cdp_evaluate(cdp, page, expression):
+    session_id = cdp.call("Target.attachToTarget",
+                          {"targetId": page["targetId"], "flatten": True})["sessionId"]
+    try:
+        result = cdp.call("Runtime.evaluate",
+                          {"expression": expression, "awaitPromise": True,
+                           "returnByValue": True, "timeout": 20000},
+                          session_id=session_id, timeout=30)
     finally:
-        sock.close()
-    result = reply.get("result", {})
+        try:
+            cdp.call("Target.detachFromTarget", {"sessionId": session_id}, timeout=3)
+        except (OSError, RuntimeError):
+            pass
     if "exceptionDetails" in result:
         raise RuntimeError("JS exception: " +
                            json.dumps(result["exceptionDetails"])[:300])
     value = result.get("result", {}).get("value")
     if not isinstance(value, str):
-        raise RuntimeError("Unexpected evaluate result: " + json.dumps(reply)[:300])
+        raise RuntimeError("Unexpected evaluate result: " + json.dumps(result)[:300])
     return json.loads(value)
 
 
-def typeless_pages(targets):
-    def rank(t):
-        url = t.get("url", "")
-        return 0 if "floating-bar" in url else 1 if "hub" in url else 2
-    pages = [t for t in targets
-             if t.get("type") == "page" and t.get("webSocketDebuggerUrl")
-             and "/Typeless/" in t.get("url", "")]
-    return sorted(pages, key=rank)
+def fetch_typeless_usage(browser_url, verbose=False):
+    with CdpSession(browser_url) as cdp:
+        return fetch_typeless_usage_in(cdp, verbose)
 
 
-def fetch_typeless_usage(targets, verbose=False):
-    pages = typeless_pages(targets)
+def fetch_typeless_usage_in(cdp, verbose):
+    pages = typeless_pages(cdp)
     if not pages:
         raise RuntimeError("no Typeless renderer page on the CDP port")
     last_error = "unknown"
@@ -651,7 +755,7 @@ def fetch_typeless_usage(targets, verbose=False):
         if verbose:
             print(f"Trying page: {page.get('url', '')[:100]}")
         try:
-            data = cdp_evaluate(page, TYPELESS_CDP_JS)
+            data = cdp_evaluate(cdp, page, TYPELESS_CDP_JS)
         except Exception as e:
             last_error = describe_error(e)
             if verbose:
@@ -668,8 +772,12 @@ def fetch_typeless_usage(targets, verbose=False):
 
 
 def probe_typeless_cdp(launch=False):
-    targets = cdp_targets()
-    if targets is None:
+    try:
+        browser_url = cdp_browser_url()
+    except RuntimeError as e:
+        print(e)
+        return
+    if browser_url is None:
         if typeless_running():
             print("Typeless is running, but nothing listens on port "
                   f"{TYPELESS_CDP_PORT}: it was started without the "
@@ -690,16 +798,18 @@ def probe_typeless_cdp(launch=False):
         subprocess.Popen([exe, TYPELESS_CDP_FLAG], close_fds=True)
         for _ in range(30):
             time.sleep(0.5)
-            targets = cdp_targets()
-            if targets and typeless_pages(targets):
-                break
-        if not targets:
+            browser_url = cdp_browser_url()
+            if browser_url:
+                with CdpSession(browser_url) as cdp:
+                    if typeless_pages(cdp):
+                        break
+        if not browser_url:
             print("DevTools port never came up. Wait a few seconds and run "
                   "the probe again.")
             return
 
     try:
-        data = fetch_typeless_usage(targets, verbose=True)
+        data = fetch_typeless_usage(browser_url, verbose=True)
     except RuntimeError as e:
         print(e)
         return
@@ -734,12 +844,12 @@ def read_typeless_manual():
 
 def collect_typeless():
     try:
-        targets = cdp_targets()
-        if targets is None:
+        browser_url = cdp_browser_url()
+        if browser_url is None:
             if typeless_running():
                 raise RuntimeError("Typeless is running without the CDP port")
             raise RuntimeError("Typeless is not running")
-        data = fetch_typeless_usage(targets)
+        data = fetch_typeless_usage(browser_url)
         return typeless_provider(data["week_word_usage_value"],
                                  data["week_word_usage_limit"],
                                  "typeless usage_stats (CDP)", now_iso())
@@ -898,14 +1008,17 @@ def main():
         return
 
     dry_run = "--dry-run" in args
+    if not dry_run and wait_for_typeless_startup():
+        log_line("Waited for Typeless startup")
+
+    snapshot = collect_all()
     if not dry_run:
+        # Typeless rewrites its autostart entry on launch, so reapply afterwards.
         try:
             if ensure_typeless_autostart():
                 log_line(f"Typeless autostart: added {TYPELESS_CDP_FLAG}")
         except OSError as e:
             log_line(f"Typeless autostart FAILED: {describe_error(e)}")
-
-    snapshot = collect_all()
     if dry_run:
         print(json.dumps(snapshot, ensure_ascii=False, indent=2))
         print("(dry-run: nothing written)")
