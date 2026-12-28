@@ -499,6 +499,13 @@ def typeless_autostart_enabled():
         return True
 
 
+class CdpTimeout(RuntimeError):
+    pass
+
+
+TYPELESS_RETRY_DELAY = 10
+
+
 def cdp_browser_url(port=TYPELESS_CDP_PORT):
     """Return the browser WebSocket URL, or None when the port is closed.
     /json/list can hang when Typeless starts silently, so /json/version is used."""
@@ -509,9 +516,11 @@ def cdp_browser_url(port=TYPELESS_CDP_PORT):
     except urllib.error.URLError as e:
         if isinstance(e.reason, ConnectionRefusedError):
             return None
+        if isinstance(e.reason, TimeoutError):
+            raise CdpTimeout(f"CDP port {port} timed out") from e
         raise RuntimeError(f"CDP port {port} did not respond ({e.reason})") from e
-    except (TimeoutError, socket.timeout) as e:
-        raise RuntimeError(f"CDP port {port} timed out") from e
+    except TimeoutError as e:
+        raise CdpTimeout(f"CDP port {port} timed out") from e
 
 
 def session_age_seconds():
@@ -675,7 +684,10 @@ def ws_recv_message(sock, buf):
 
 class CdpSession:
     def __init__(self, url):
-        self.sock, self.buf = ws_connect(url)
+        try:
+            self.sock, self.buf = ws_connect(url)
+        except TimeoutError as e:
+            raise CdpTimeout("CDP WebSocket connection timed out") from e
         self.next_id = 0
 
     def __enter__(self):
@@ -699,8 +711,11 @@ class CdpSession:
         deadline = time.monotonic() + timeout
         while True:
             if time.monotonic() > deadline:
-                raise RuntimeError(f"CDP {method} timed out")
-            text, self.buf = ws_recv_message(self.sock, self.buf)
+                raise CdpTimeout(f"CDP {method} timed out")
+            try:
+                text, self.buf = ws_recv_message(self.sock, self.buf)
+            except TimeoutError as e:
+                raise CdpTimeout(f"CDP {method} timed out") from e
             reply = json.loads(text)
             if reply.get("id") == self.next_id:
                 break
@@ -756,6 +771,8 @@ def fetch_typeless_usage_in(cdp, verbose):
             print(f"Trying page: {page.get('url', '')[:100]}")
         try:
             data = cdp_evaluate(cdp, page, TYPELESS_CDP_JS)
+        except CdpTimeout:
+            raise
         except Exception as e:
             last_error = describe_error(e)
             if verbose:
@@ -842,14 +859,34 @@ def read_typeless_manual():
                              m.get("period_start"), m.get("period_end"))
 
 
+def read_typeless_usage():
+    browser_url = cdp_browser_url()
+    if browser_url is None:
+        if typeless_running():
+            raise RuntimeError("Typeless is running without the CDP port")
+        raise RuntimeError("Typeless is not running")
+    return fetch_typeless_usage(browser_url)
+
+
+def retry_once_on_timeout(func, delay=TYPELESS_RETRY_DELAY, on_retry=None):
+    try:
+        return func()
+    except CdpTimeout as e:
+        if on_retry:
+            on_retry(f"Typeless: {e}; retrying in {delay}s")
+        time.sleep(delay)
+        return func()
+
+
+def report_retry(msg):
+    print(f"WARN: {msg}")
+    if "--dry-run" not in sys.argv[1:]:
+        log_line(msg)
+
+
 def collect_typeless():
     try:
-        browser_url = cdp_browser_url()
-        if browser_url is None:
-            if typeless_running():
-                raise RuntimeError("Typeless is running without the CDP port")
-            raise RuntimeError("Typeless is not running")
-        data = fetch_typeless_usage(browser_url)
+        data = retry_once_on_timeout(read_typeless_usage, on_retry=report_retry)
         return typeless_provider(data["week_word_usage_value"],
                                  data["week_word_usage_limit"],
                                  "typeless usage_stats (CDP)", now_iso())
@@ -969,6 +1006,16 @@ def self_test():
     assert with_cdp_flag(flagged) == flagged
 
     assert "<redacted>" in describe_error(RuntimeError("x" * 60))
+
+    attempts = []
+
+    def flaky():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise CdpTimeout("test timeout")
+        return "ok"
+
+    assert retry_once_on_timeout(flaky, delay=0) == "ok" and len(attempts) == 2
 
     with tempfile.TemporaryDirectory() as folder:
         path = os.path.join(folder, "snapshots.jsonl")
